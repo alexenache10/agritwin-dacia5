@@ -21,9 +21,11 @@ class DACIA5Config:
     train_csv: Path = train_dir / "train.csv"
     test_csv: Path = test_dir / "test.csv"
 
-    cache_path: Path = Path("data/processed/dacia5_cp2_cache.pkl")
-    results_json_path: Path = Path("docs/cp2_metrics.json")
-    figure_cp2_path: Path = Path("docs/cp2_baseline_representation.png")
+    cache_path: Path = Path("data/processed/dacia5_cache.pkl")
+    baseline_metrics_path: Path = Path("docs/baseline_metrics.json")
+    temporal_metrics_path: Path = Path("docs/temporal_metrics.json")
+    comparison_figure_path: Path = Path("docs/temporal_vs_baseline.png")
+    benchmark_csv_path: Path = Path("results_v1_A6.csv")
 
     crop_names = {
         101: "Winter wheat",
