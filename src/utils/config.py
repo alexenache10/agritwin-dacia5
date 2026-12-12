@@ -27,6 +27,11 @@ class DACIA5Config:
     comparison_figure_path: Path = Path("docs/temporal_vs_baseline.png")
     benchmark_csv_path: Path = Path("results_v1_A6.csv")
 
+    ablation_metrics_path: Path = Path("docs/ablation_metrics.json")
+    ablation_csv_path: Path = Path("results_ablation.csv")
+    ablation_figure_path: Path = Path("docs/ablation_and_loyo.png")
+    confusion_figure_path: Path = Path("docs/confusion_m08_2024.png")
+
     crop_names = {
         101: "Winter wheat",
         108: "Corn",

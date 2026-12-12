@@ -1,11 +1,14 @@
 import math
-from typing import Optional
+from typing import Optional, Tuple, Union
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 
 class FourierDOYEncoder(nn.Module):
+    """Low-harmonic Fourier positional encoding anchored to the annual cycle."""
+
     def __init__(self, d_model: int, num_harmonics: int = 6):
         super().__init__()
         freqs = torch.arange(1, num_harmonics + 1, dtype=torch.float32) * (2.0 * math.pi / 365.25)
@@ -24,6 +27,8 @@ class FourierDOYEncoder(nn.Module):
 
 
 class ModalityTransformerEncoder(nn.Module):
+    """Single-stream temporal self-attention block for a sensor modality."""
+
     def __init__(self, in_channels: int, d_model: int, n_heads: int = 4, dropout: float = 0.2):
         super().__init__()
         self.proj = nn.Sequential(
@@ -43,14 +48,15 @@ class ModalityTransformerEncoder(nn.Module):
 
     def forward(self, x: torch.Tensor, pos: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
         h = self.proj(x) + pos
-        kpm = ~mask
-        attn_out, _ = self.attn(h, h, h, key_padding_mask=kpm)
+        attn_out, _ = self.attn(h, h, h, key_padding_mask=~mask)
         h = self.norm1(h + attn_out)
         h = self.norm2(h + self.mlp(h))
         return h * mask.unsqueeze(-1).float()
 
 
 class CrossModalAttention(nn.Module):
+    """Bidirectional cross-attention aligning SAR (S1) and optical (S2) streams."""
+
     def __init__(self, d_model: int, n_heads: int = 4):
         super().__init__()
         self.d_model = d_model
@@ -70,7 +76,9 @@ class CrossModalAttention(nn.Module):
         self.norm_s1 = nn.LayerNorm(d_model)
         self.norm_s2 = nn.LayerNorm(d_model)
 
-    def forward(self, h_s1: torch.Tensor, h_s2: torch.Tensor, mask: torch.Tensor):
+    def forward(
+        self, h_s1: torch.Tensor, h_s2: torch.Tensor, mask: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         b, t, _ = h_s1.shape
         mask_expanded = mask.unsqueeze(1).unsqueeze(2).expand(-1, self.n_heads, t, -1)
 
@@ -98,6 +106,8 @@ class CrossModalAttention(nn.Module):
 
 
 class LTAE(nn.Module):
+    """Cross-modal Multi-Query L-TAE with optional ablation switches."""
+
     def __init__(
         self,
         in_channels: int = 8,
@@ -107,32 +117,41 @@ class LTAE(nn.Module):
         n_queries: int = 4,
         d_k: int = 16,
         dropout: float = 0.20,
+        modality: str = "s1_s2",
+        fusion_mode: str = "xmodal",
     ):
         super().__init__()
+        self.in_channels = in_channels
         self.d_model = d_model
         self.n_heads = n_heads
         self.n_queries = n_queries
         self.d_k = d_k
+        self.modality = modality
+        self.fusion_mode = fusion_mode
 
         self.pe = FourierDOYEncoder(d_model, num_harmonics=6)
 
-        self.s1_enc = ModalityTransformerEncoder(3, d_model, n_heads=n_heads, dropout=dropout)
-        self.s2_enc = ModalityTransformerEncoder(5, d_model, n_heads=n_heads, dropout=dropout)
-        self.cross_modal = CrossModalAttention(d_model, n_heads=n_heads)
+        if modality == "s1_s2" and fusion_mode == "xmodal":
+            self.s1_enc = ModalityTransformerEncoder(3, d_model, n_heads=n_heads, dropout=dropout)
+            self.s2_enc = ModalityTransformerEncoder(5, d_model, n_heads=n_heads, dropout=dropout)
+            self.cross_modal = CrossModalAttention(d_model, n_heads=n_heads)
+            self.gate = nn.Sequential(
+                nn.Linear(d_model * 2, d_model),
+                nn.GELU(),
+                nn.Linear(d_model, d_model),
+                nn.Sigmoid(),
+            )
+            self.fuse_proj = nn.Sequential(
+                nn.Linear(d_model * 2, d_model),
+                nn.LayerNorm(d_model),
+                nn.GELU(),
+                nn.Dropout(dropout),
+            )
+        else:
+            # Single-stream path for S1-only, S2-only, or early concatenation ablations
+            self.single_enc = ModalityTransformerEncoder(in_channels, d_model, n_heads=n_heads, dropout=dropout)
 
-        self.gate = nn.Sequential(
-            nn.Linear(d_model * 2, d_model),
-            nn.GELU(),
-            nn.Linear(d_model, d_model),
-            nn.Sigmoid(),
-        )
-        self.fuse_proj = nn.Sequential(
-            nn.Linear(d_model * 2, d_model),
-            nn.LayerNorm(d_model),
-            nn.GELU(),
-            nn.Dropout(dropout),
-        )
-
+        # Latent denoising head used only as a training-time regularizer
         self.denoiser = nn.Sequential(
             nn.Linear(d_model + 1, d_model),
             nn.GELU(),
@@ -158,6 +177,29 @@ class LTAE(nn.Module):
         self.classifier_weight = nn.Parameter(torch.randn(num_classes, d_model))
         nn.init.kaiming_uniform_(self.classifier_weight, a=math.sqrt(5))
 
+    def _encode_sequence(
+        self,
+        x: torch.Tensor,
+        pos: torch.Tensor,
+        mask: torch.Tensor,
+        s2_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        mask_f = mask.unsqueeze(-1).float()
+
+        if self.modality == "s1_s2" and self.fusion_mode == "xmodal":
+            h_s1 = self.s1_enc(x[..., :3], pos, mask)
+            h_s2 = self.s2_enc(x[..., 3:], pos, mask)
+            if s2_mask is not None:
+                h_s2 = h_s2 * s2_mask.unsqueeze(-1).float()
+            h_s1, h_s2 = self.cross_modal(h_s1, h_s2, mask)
+            g = self.gate(torch.cat([h_s1, h_s2], dim=-1))
+            return self.fuse_proj(torch.cat([h_s1, h_s2 * g], dim=-1)) * mask_f
+
+        x_in = x
+        if self.modality == "s1_s2" and s2_mask is not None:
+            x_in = torch.cat([x[..., :3], x[..., 3:] * s2_mask.unsqueeze(-1).float()], dim=-1)
+        return self.single_enc(x_in, pos, mask)
+
     def extract_features(
         self,
         x: torch.Tensor,
@@ -165,24 +207,12 @@ class LTAE(nn.Module):
         mask: torch.Tensor,
         s2_mask: Optional[torch.Tensor] = None,
         return_diff_loss: bool = False,
-    ):
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         b, t, _ = x.shape
         mask_f = mask.unsqueeze(-1).float()
         pos = self.pe(doys)
 
-        x_s1 = x[..., :3]
-        x_s2 = x[..., 3:]
-
-        h_s1 = self.s1_enc(x_s1, pos, mask)
-        h_s2 = self.s2_enc(x_s2, pos, mask)
-
-        if s2_mask is not None:
-            h_s2 = h_s2 * s2_mask.unsqueeze(-1).float()
-
-        h_s1, h_s2 = self.cross_modal(h_s1, h_s2, mask)
-
-        g = self.gate(torch.cat([h_s1, h_s2], dim=-1))
-        h_fused = self.fuse_proj(torch.cat([h_s1, h_s2 * g], dim=-1)) * mask_f
+        h_fused = self._encode_sequence(x, pos, mask, s2_mask=s2_mask)
 
         diff_loss = torch.tensor(0.0, device=x.device)
         if return_diff_loss and self.training:
@@ -193,6 +223,7 @@ class LTAE(nn.Module):
             pred_eps = self.denoiser(torch.cat([noisy_h, sigma_expanded], dim=-1)) * mask_f
             diff_loss = F.mse_loss(pred_eps, eps * mask_f)
 
+        # Multi-query master temporal attention
         h_pos = h_fused + pos
         k = self.to_k(h_pos).view(b, t, self.n_heads, self.d_k).permute(0, 2, 1, 3)
         v = self.to_v(h_fused).view(b, t, self.n_heads, self.d_k).permute(0, 2, 1, 3)
@@ -204,6 +235,7 @@ class LTAE(nn.Module):
         attn_weights = torch.nan_to_num(F.softmax(scores, dim=-1), nan=0.0)
         attn_out = torch.matmul(attn_weights, v).permute(0, 2, 1, 3).reshape(b, self.n_queries * self.n_heads * self.d_k)
 
+        # Masked multi-statistic pooling for temporal shift robustness
         lengths = mask_f.sum(dim=1).clamp(min=1.0)
         mean_pool = (h_fused * mask_f).sum(dim=1) / lengths
         var_pool = (((h_fused - mean_pool.unsqueeze(1)) ** 2) * mask_f).sum(dim=1) / lengths
@@ -226,5 +258,5 @@ class LTAE(nn.Module):
         mask: torch.Tensor,
         s2_mask: Optional[torch.Tensor] = None,
         return_diff_loss: bool = False,
-    ):
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         return self.extract_features(x, doys, mask, s2_mask=s2_mask, return_diff_loss=return_diff_loss)

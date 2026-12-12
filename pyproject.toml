@@ -16,8 +16,8 @@ pandas = "^2.2.2"
 scikit-learn = "^1.5.1"
 matplotlib = "^3.9.2"
 seaborn = "^0.13.2"
-torch = {version = "^2.15.0", source = "pytorch-cpu"}
-torchvision = {version = "^0.29.2", source = "pytorch-cpu"}
+torch = {version = "^2.11.0", source = "pytorch-cu128"}
+torchvision = {version = "^0.26.0", source = "pytorch-cu128"}
 
 [tool.poetry.group.dev.dependencies]
 jupyterlab = "^4.2.4"
@@ -28,6 +28,12 @@ ipykernel = "^6.29.5"
 [[tool.poetry.source]]
 name = "pytorch-cpu"
 url = "https://download.pytorch.org/whl/cpu"
+priority = "explicit"
+
+
+[[tool.poetry.source]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
 priority = "explicit"
 
 [build-system]

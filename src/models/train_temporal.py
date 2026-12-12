@@ -11,7 +11,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 from sklearn.metrics import accuracy_score, f1_score
 from sklearn.model_selection import StratifiedKFold
-from torch.utils.data import DataLoader, Dataset
 
 from src.models.ltae import LTAE
 from src.models.representations import load_or_build_cache
@@ -24,7 +23,10 @@ IDX_TO_TARGET = {i: t for t, i in TARGET_TO_IDX.items()}
 
 def get_execution_device(device_override: Optional[str] = None) -> torch.device:
     if device_override:
-        return torch.device(device_override)
+        dev = torch.device(device_override)
+        if dev.type == "cuda":
+            _ = torch.zeros(2, 8, device=dev)
+        return dev
     if torch.cuda.is_available():
         try:
             t = torch.zeros(2, 8, device="cuda")
@@ -51,100 +53,70 @@ def compute_channel_stats(
     return mean, std
 
 
-class SITSDataset(Dataset):
-    def __init__(
-        self,
-        records: List[Dict[str, Any]],
-        max_month: int = 10,
-        augment: bool = False,
-        ch_mean: Optional[np.ndarray] = None,
-        ch_std: Optional[np.ndarray] = None,
-    ):
-        self.augment = augment
-        self.samples = []
+def build_resident_tensors(
+    records: List[Dict[str, Any]],
+    max_month: int,
+    ch_mean: np.ndarray,
+    ch_std: np.ndarray,
+    device: torch.device,
+    modality: str = "s1_s2",
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, np.ndarray]:
+    seqs, doys, labels, raw_targets = [], [], [], []
+    for r in records:
+        idx = np.where(r["months"] <= max_month)[0]
+        if len(idx) == 0:
+            continue
+        bio = r["bio_seq"][idx]
+        if modality == "s1_only":
+            seq = bio[:, :3]
+        elif modality == "s2_only":
+            seq = bio[:, 3:]
+        else:
+            seq = bio
+        seq = (seq.astype(np.float32) - ch_mean) / ch_std
+        seqs.append(torch.from_numpy(seq))
+        doys.append(torch.from_numpy(r["doys"][idx].astype(np.float32)))
+        raw_y = int(r["target"])
+        labels.append(TARGET_TO_IDX[raw_y])
+        raw_targets.append(raw_y)
 
-        for r in records:
-            idx = np.where(r["months"] <= max_month)[0]
-            if len(idx) == 0:
-                continue
+    n = len(seqs)
+    max_len = max(s.shape[0] for s in seqs)
+    feat_dim = seqs[0].shape[-1]
 
-            seq = r["bio_seq"][idx].astype(np.float32)
-            if ch_mean is not None and ch_std is not None:
-                seq = (seq - ch_mean) / ch_std
+    x_pad = torch.zeros((n, max_len, feat_dim), dtype=torch.float32, device=device)
+    doy_pad = torch.zeros((n, max_len), dtype=torch.float32, device=device)
+    mask_pad = torch.zeros((n, max_len), dtype=torch.bool, device=device)
 
-            raw_y = int(r["target"])
-            self.samples.append(
-                {
-                    "x": torch.from_numpy(seq).float(),
-                    "doy": torch.from_numpy(r["doys"][idx]).float(),
-                    "y": raw_y,
-                    "label": TARGET_TO_IDX[raw_y],
-                    "parcel_uid": r["parcel_uid"],
-                }
-            )
+    for i in range(n):
+        l = seqs[i].shape[0]
+        x_pad[i, :l] = seqs[i]
+        doy_pad[i, :l] = doys[i]
+        mask_pad[i, :l] = True
 
-        self.targets = [s["y"] for s in self.samples]
-        self.labels = [s["label"] for s in self.samples]
-
-    def __len__(self) -> int:
-        return len(self.samples)
-
-    def __getitem__(self, idx: int) -> Dict[str, Any]:
-        sample = self.samples[idx]
-        x = sample["x"].clone()
-        doy = sample["doy"].clone()
-
-        if self.augment:
-            seq_len = x.shape[0]
-            if seq_len > 3:
-                keep_prob = np.random.uniform(0.75, 1.0)
-                mask_keep = torch.rand(seq_len) < keep_prob
-                if mask_keep.sum() >= 2:
-                    x = x[mask_keep]
-                    doy = doy[mask_keep]
-
-            global_shift = float(np.random.uniform(-10.0, 10.0))
-            step_jitter = torch.randn_like(doy) * 1.0
-            doy = torch.clamp(doy + global_shift + step_jitter, min=1.0, max=366.0)
-
-            scale = torch.empty((1, x.shape[-1])).uniform_(0.95, 1.05)
-            offset = torch.randn((1, x.shape[-1])) * 0.04
-            step_noise = torch.randn_like(x) * 0.02
-            x = x * scale + offset + step_noise
-
-        return {
-            "x": x,
-            "doy": doy,
-            "y": sample["y"],
-            "label": sample["label"],
-            "parcel_uid": sample["parcel_uid"],
-        }
+    y_tensor = torch.tensor(labels, dtype=torch.long, device=device)
+    return x_pad, doy_pad, mask_pad, y_tensor, np.array(raw_targets, dtype=np.int64)
 
 
-def pad_collate_fn(batch: List[Dict[str, Any]]) -> Dict[str, torch.Tensor]:
-    lengths = [len(b["x"]) for b in batch]
-    max_len = max(lengths)
-    feat_dim = batch[0]["x"].shape[-1]
+def augment_tensor_batch(
+    x: torch.Tensor, doy: torch.Tensor, mask: torch.Tensor
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    b, t, c = x.shape
+    dev = x.device
+    if t > 3:
+        keep_prob = torch.empty((b, 1), device=dev).uniform_(0.75, 1.0)
+        rand_keep = torch.rand((b, t), device=dev) < keep_prob
+        new_mask = mask & rand_keep
+        valid_counts = new_mask.sum(dim=1)
+        mask = torch.where((valid_counts >= 2).unsqueeze(1), new_mask, mask)
 
-    x_padded = torch.zeros((len(batch), max_len, feat_dim), dtype=torch.float32)
-    doy_padded = torch.zeros((len(batch), max_len), dtype=torch.float32)
-    mask = torch.zeros((len(batch), max_len), dtype=torch.bool)
-    labels = torch.tensor([b["label"] for b in batch], dtype=torch.long)
-    raw_targets = torch.tensor([b["y"] for b in batch], dtype=torch.long)
+    global_shift = torch.empty((b, 1), device=dev).uniform_(-10.0, 10.0)
+    doy = torch.clamp(doy + global_shift + torch.randn_like(doy), min=1.0, max=366.0)
 
-    for i, b in enumerate(batch):
-        l = lengths[i]
-        x_padded[i, :l] = b["x"]
-        doy_padded[i, :l] = b["doy"]
-        mask[i, :l] = True
-
-    return {
-        "x": x_padded,
-        "doy": doy_padded,
-        "mask": mask,
-        "labels": labels,
-        "raw_targets": raw_targets,
-    }
+    scale = torch.empty((b, 1, c), device=dev).uniform_(0.95, 1.05)
+    offset = torch.randn((b, 1, c), device=dev) * 0.04
+    x = x * scale + offset + torch.randn_like(x) * 0.02
+    return x, doy, mask
 
 
 class LDAMLoss(nn.Module):
@@ -158,7 +130,6 @@ class LDAMLoss(nn.Module):
     def forward(self, x: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         index = torch.zeros_like(x, dtype=torch.bool)
         index.scatter_(1, target.data.view(-1, 1), 1)
-
         batch_m = torch.matmul(self.m_list[None, :], index.type(torch.float32).transpose(0, 1)).view((-1, 1))
         x_m = x - batch_m
         output = torch.where(index, x_m, x)
@@ -186,34 +157,37 @@ class EMA:
 
 def train_single_model(
     model: nn.Module,
-    train_loader: DataLoader,
-    val_loader: DataLoader,
+    train_data: Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    val_data: Tuple[torch.Tensor, torch.Tensor, torch.Tensor, np.ndarray],
     criterion: nn.Module,
     optimizer: torch.optim.Optimizer,
     scheduler: torch.optim.lr_scheduler._LRScheduler,
-    device: torch.device,
     epochs: int = 70,
+    batch_size: int = 16,
 ) -> float:
+    x_tr, doy_tr, mask_tr, y_tr = train_data
+    x_val, doy_val, mask_val, y_val_np = val_data
+    n_train = x_tr.shape[0]
+    dev = x_tr.device
+    present_val = np.unique(y_val_np)
+
     best_f1 = -1.0
     best_weights = None
     ema = EMA(model, decay=0.992)
 
     for _ in range(epochs):
         model.train()
-        for batch in train_loader:
-            x = batch["x"].to(device)
-            doy = batch["doy"].to(device)
-            mask = batch["mask"].to(device)
-            labels = batch["labels"].to(device)
+        perm = torch.randperm(n_train, device=dev)
+        for start in range(0, n_train, batch_size):
+            idx = perm[start : start + batch_size]
+            bx, bdoy, bmask = augment_tensor_batch(x_tr[idx], doy_tr[idx], mask_tr[idx])
+            by = y_tr[idx]
 
-            if np.random.rand() < 0.15:
-                s2_mask = torch.zeros_like(mask)
-            else:
-                s2_mask = torch.ones_like(mask)
+            s2_mask = torch.zeros_like(bmask) if torch.rand(1, device=dev).item() < 0.15 else torch.ones_like(bmask)
 
-            optimizer.zero_grad()
-            logits, diff_loss = model(x, doy, mask, s2_mask=s2_mask, return_diff_loss=True)
-            loss = criterion(logits, labels) + 0.05 * diff_loss
+            optimizer.zero_grad(set_to_none=True)
+            logits, diff_loss = model(bx, bdoy, bmask, s2_mask=s2_mask, return_diff_loss=True)
+            loss = criterion(logits, by) + 0.05 * diff_loss
 
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
@@ -223,53 +197,35 @@ def train_single_model(
 
         ema.apply_shadow()
         model.eval()
-        all_preds, all_trues = [], []
         with torch.no_grad():
-            for batch in val_loader:
-                x = batch["x"].to(device)
-                doy = batch["doy"].to(device)
-                mask = batch["mask"].to(device)
-                preds = model(x, doy, mask).argmax(dim=-1).cpu().numpy()
-                all_preds.extend(preds)
-                all_trues.extend(batch["labels"].numpy())
+            preds = model(x_val, doy_val, mask_val).argmax(dim=-1).cpu().numpy()
 
-        present = np.unique(all_trues)
-        f1 = f1_score(all_trues, all_preds, labels=present, average="macro", zero_division=0)
+        f1 = f1_score(y_val_np, preds, labels=present_val, average="macro", zero_division=0)
         if f1 > best_f1:
             best_f1 = f1
-            best_weights = {k: v.cpu().clone() for k, v in model.state_dict().items()}
+            best_weights = {k: v.clone() for k, v in model.state_dict().items()}
         ema.restore()
 
     if best_weights is not None:
-        model.load_state_dict({k: v.to(device) for k, v in best_weights.items()})
+        model.load_state_dict(best_weights)
 
     return best_f1
 
 
-def predict_proba_tta(
-    model: nn.Module, loader: DataLoader, device: torch.device
-) -> Tuple[np.ndarray, np.ndarray]:
+def predict_proba_tta_tensors(
+    model: nn.Module,
+    x: torch.Tensor,
+    base_doy: torch.Tensor,
+    mask: torch.Tensor,
+) -> np.ndarray:
     model.eval()
-    probs_list, raw_targets_list = [], []
-    shifts = [0.0, -5.0, 5.0]
-
+    shifts = (0.0, -5.0, 5.0)
     with torch.no_grad():
-        for batch in loader:
-            x = batch["x"].to(device)
-            base_doy = batch["doy"].to(device)
-            mask = batch["mask"].to(device)
-
-            tta_logits = []
-            for s in shifts:
-                shifted_doy = torch.clamp(base_doy + s, min=1.0, max=366.0)
-                logits = model(x, shifted_doy, mask)
-                tta_logits.append(F.softmax(logits, dim=-1))
-
-            avg_probs = torch.stack(tta_logits, dim=0).mean(dim=0).cpu().numpy()
-            probs_list.append(avg_probs)
-            raw_targets_list.extend(batch["raw_targets"].numpy())
-
-    return np.concatenate(probs_list, axis=0), np.array(raw_targets_list)
+        tta_probs = [
+            F.softmax(model(x, torch.clamp(base_doy + s, min=1.0, max=366.0), mask), dim=-1)
+            for s in shifts
+        ]
+        return torch.stack(tta_probs, dim=0).mean(dim=0).cpu().numpy()
 
 
 def plot_benchmark_comparison(summary_results: dict, output_image_path: Path) -> None:
@@ -376,8 +332,6 @@ def run_temporal_benchmark(
     target_json = json_output_path or config.temporal_metrics_path
     target_fig = fig_output_path or config.comparison_figure_path
 
-    in_feat_dim = 8
-
     for m in config.eval_months:
         m_str = f"M{m:02d}"
         print(f"\n[Processing Cutoff {m_str}] Training XModal-Diffusion-LTAE (5-Fold CV & Deep Ensemble 2024)...")
@@ -404,113 +358,65 @@ def run_temporal_benchmark(
                 val_sub = [active_train_records[i] for i in val_idx]
 
                 ch_mean, ch_std = compute_channel_stats(tr_sub, max_month=m)
+                x_tr, doy_tr, mask_tr, y_tr, _ = build_resident_tensors(tr_sub, m, ch_mean, ch_std, device)
+                x_val, doy_val, mask_val, y_val, val_raw_t = build_resident_tensors(val_sub, m, ch_mean, ch_std, device)
+                x_te, doy_te, mask_te, _, test_raw_targets = build_resident_tensors(active_test_records, m, ch_mean, ch_std, device)
 
-                tr_ds_aug = SITSDataset(tr_sub, max_month=m, augment=True, ch_mean=ch_mean, ch_std=ch_std)
-                val_ds_plain = SITSDataset(val_sub, max_month=m, augment=False, ch_mean=ch_mean, ch_std=ch_std)
-                test_ds_fold = SITSDataset(active_test_records, max_month=m, augment=False, ch_mean=ch_mean, ch_std=ch_std)
-
-                use_pin = device.type == "cuda"
-                tr_ld = DataLoader(tr_ds_aug, batch_size=batch_size, shuffle=True, collate_fn=pad_collate_fn, pin_memory=use_pin)
-                val_ld = DataLoader(val_ds_plain, batch_size=32, shuffle=False, collate_fn=pad_collate_fn, pin_memory=use_pin)
-                te_ld = DataLoader(test_ds_fold, batch_size=32, shuffle=False, collate_fn=pad_collate_fn, pin_memory=use_pin)
-
-                fold_counts = np.bincount(np.array(tr_ds_aug.labels), minlength=10)
+                fold_counts = np.bincount(y_tr.cpu().numpy(), minlength=10)
                 criterion = LDAMLoss(cls_num_list=fold_counts.tolist(), max_m=0.5).to(device)
 
-                model = LTAE(in_channels=in_feat_dim, num_classes=10, n_queries=4).to(device)
+                model = LTAE(in_channels=8, num_classes=10, n_queries=4).to(device)
                 optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+                steps_per_epoch = max((x_tr.shape[0] + batch_size - 1) // batch_size, 1)
                 scheduler = torch.optim.lr_scheduler.OneCycleLR(
                     optimizer,
                     max_lr=lr,
                     epochs=epochs,
-                    steps_per_epoch=max(len(tr_ld), 1),
+                    steps_per_epoch=steps_per_epoch,
                     pct_start=0.15,
                 )
 
                 train_single_model(
                     model,
-                    tr_ld,
-                    val_ld,
+                    (x_tr, doy_tr, mask_tr, y_tr),
+                    (x_val, doy_val, mask_val, y_val.cpu().numpy()),
                     criterion,
                     optimizer,
                     scheduler,
-                    device,
                     epochs=epochs,
+                    batch_size=batch_size,
                 )
 
-                val_probs, val_raw_t = predict_proba_tta(model, val_ld, device)
+                val_probs = predict_proba_tta_tensors(model, x_val, doy_val, mask_val)
                 val_preds_raw = np.array([IDX_TO_TARGET[i] for i in val_probs.argmax(axis=-1)])
                 present_val = np.unique(val_raw_t)
-                fold_f1s.append(
-                    f1_score(
-                        val_raw_t,
-                        val_preds_raw,
-                        labels=present_val,
-                        average="macro",
-                        zero_division=0,
-                    )
-                )
+                fold_f1s.append(f1_score(val_raw_t, val_preds_raw, labels=present_val, average="macro", zero_division=0))
                 fold_oas.append(accuracy_score(val_raw_t, val_preds_raw))
 
-                fold_test_probs, test_raw_targets = predict_proba_tta(model, te_ld, device)
-                if ensemble_probs is None:
-                    ensemble_probs = fold_test_probs
-                else:
-                    ensemble_probs = ensemble_probs + fold_test_probs
+                fold_test_probs = predict_proba_tta_tensors(model, x_te, doy_te, mask_te)
+                ensemble_probs = fold_test_probs if ensemble_probs is None else ensemble_probs + fold_test_probs
 
             mean_seed_f1 = float(np.mean(fold_f1s))
             mean_seed_oa = float(np.mean(fold_oas))
             cv_ltae_f1s.append(mean_seed_f1)
             cv_ltae_oas.append(mean_seed_oa)
 
-            csv_rows.append(
-                [
-                    "CV_2020-2023",
-                    m_str,
-                    "XModal-Diffusion-LTAE",
-                    "R1_Bio_ZScore_LDAM",
-                    seed,
-                    mean_seed_f1,
-                    mean_seed_oa,
-                ]
-            )
+            csv_rows.append(["CV_2020-2023", m_str, "XModal-Diffusion-LTAE", "R1_Bio_ZScore_LDAM", seed, mean_seed_f1, mean_seed_oa])
             rf_f1 = baseline_data["cv_2020_2023"]["R1_s1_s2"][str(m)]["rf_macro_f1_mean"]
             rf_oa = baseline_data["cv_2020_2023"]["R1_s1_s2"][str(m)]["rf_oa_mean"]
-            csv_rows.append(
-                ["CV_2020-2023", m_str, "RandomForest", "R1_Biophysical", seed, rf_f1, rf_oa]
-            )
+            csv_rows.append(["CV_2020-2023", m_str, "RandomForest", "R1_Biophysical", seed, rf_f1, rf_oa])
 
             ens_preds_raw = np.array([IDX_TO_TARGET[i] for i in (ensemble_probs / 5.0).argmax(axis=-1)])
             present_2024 = np.unique(test_raw_targets)
-            f1_24 = float(
-                f1_score(
-                    test_raw_targets,
-                    ens_preds_raw,
-                    labels=present_2024,
-                    average="macro",
-                    zero_division=0,
-                )
-            )
+            f1_24 = float(f1_score(test_raw_targets, ens_preds_raw, labels=present_2024, average="macro", zero_division=0))
             oa_24 = float(accuracy_score(test_raw_targets, ens_preds_raw))
             t24_ltae_f1s.append(f1_24)
             t24_ltae_oas.append(oa_24)
 
-            csv_rows.append(
-                [
-                    "Test_2024",
-                    m_str,
-                    "XModal-Diffusion-LTAE",
-                    "R1_Bio_ZScore_LDAM_TTA",
-                    seed,
-                    f1_24,
-                    oa_24,
-                ]
-            )
+            csv_rows.append(["Test_2024", m_str, "XModal-Diffusion-LTAE", "R1_Bio_ZScore_LDAM_TTA", seed, f1_24, oa_24])
             rf_24_f1 = baseline_data["test_2024"]["R1_s1_s2"][str(m)]["rf_macro_f1_mean"]
             rf_24_oa = baseline_data["test_2024"]["R1_s1_s2"][str(m)]["rf_oa_mean"]
-            csv_rows.append(
-                ["Test_2024", m_str, "RandomForest", "R1_Biophysical", seed, rf_24_f1, rf_24_oa]
-            )
+            csv_rows.append(["Test_2024", m_str, "RandomForest", "R1_Biophysical", seed, rf_24_f1, rf_24_oa])
 
         summary_results["cv_5fold"][m_str] = {
             "ltae_f1_mean": float(np.mean(cv_ltae_f1s)),
